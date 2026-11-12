@@ -27,7 +27,15 @@ struct AccessibilityText {
 
     /// Identifies the note on display. Notes shows every note in the same text area, so this
     /// is how a switch to another note is noticed.
-    var noteIdentifier: String? { attribute(kAXIdentifierAttribute) }
+    /// Empty when Notes gives the text area no identifier; nil when Notes did not answer.
+    var noteIdentifier: String? {
+        var value: CFTypeRef?
+        switch AXUIElementCopyAttributeValue(element, kAXIdentifierAttribute as CFString, &value) {
+        case .success: return value as? String ?? ""
+        case .noValue, .attributeUnsupported: return ""
+        default: return nil
+        }
+    }
 
     /// Screen rectangle (top-left origin, like all Accessibility geometry) where a block cursor
     /// at `location` should be drawn when there is no character to select: on an empty line or

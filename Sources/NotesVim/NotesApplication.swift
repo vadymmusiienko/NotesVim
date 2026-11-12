@@ -34,11 +34,26 @@ final class NotesApplication {
         case noteList
         /// The search field, the folder list, a sheet, ...
         case other
+        /// Notes did not answer in time, usually because it is busy (syncing, a big note).
+        /// Says nothing about where focus is, so it must never change NotesVim's mode.
+        case unknown
     }
 
     func focus() -> Focus {
-        guard let element = copyElement(application, kAXFocusedUIElementAttribute) else { return .other }
-        if Self.isNoteBody(element) { return .noteBody(AccessibilityText(element: element)) }
+        var value: CFTypeRef?
+        switch AXUIElementCopyAttributeValue(application, kAXFocusedUIElementAttribute as CFString, &value) {
+        case .success:
+            break
+        case .noValue:
+            return .other
+        default:
+            return .unknown
+        }
+        guard let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return .other }
+        let element = value as! AXUIElement
+        var role: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role) == .success else { return .unknown }
+        if role as? String == kAXTextAreaRole { return .noteBody(AccessibilityText(element: element)) }
         if Self.isNoteList(element) { return .noteList }
         return .other
     }

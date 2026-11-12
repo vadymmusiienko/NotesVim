@@ -468,6 +468,35 @@ let scenarios: [(String, () -> String?)] = [
         let backInNotes = iconShown()
         return inNotes && !inFinder && backInNotes ? nil : "icon shown in Notes \(inNotes), in Finder \(inFinder), back in Notes \(backInNotes)"
     }),
+    ("keys pressed while Notes is busy are never typed into the note", {
+        // Notes stops answering Accessibility requests while it is busy (iCloud sync, a big
+        // note). Freezing it simulates that. A key in Normal mode must not reach Notes as text.
+        func frozen(for seconds: Double, then keys: String) -> (String, NSRange) {
+            kill(notes.processIdentifier, SIGSTOP)
+            usleep(100_000)
+            type(keys)
+            usleep(useconds_t(seconds * 1_000_000))
+            kill(notes.processIdentifier, SIGCONT)
+            usleep(1_200_000)
+            let body = noteBody()
+            let text = String((attribute(body, kAXValueAttribute) as! String).dropFirst(title.count))
+            var selection = range(body)
+            selection.location -= title.utf16.count
+            return (text, selection)
+        }
+        setBody("|abc\ndef")
+        // A short hiccup: the key waits for Notes and then moves the cursor.
+        let short = frozen(for: 0.8, then: "j")
+        guard short.0 == "abc\ndef" else { return "after a short freeze the note is \(short.0.debugDescription)" }
+        guard short.1 == NSRange(location: 4, length: 1) else { return "after a short freeze j left the cursor at \(short.1)" }
+        // A long one: the key is dropped, and NotesVim stays in Normal mode.
+        let long = frozen(for: 3, then: "k")
+        guard long.0 == "abc\ndef" else { return "after a long freeze the note is \(long.0.debugDescription)" }
+        type("x")
+        usleep(400_000)
+        let afterX = String((attribute(noteBody(), kAXValueAttribute) as! String).dropFirst(title.count))
+        return afterX.hasPrefix("abc\n") && afterX.count == 6 ? nil : "x after the freeze gave \(afterX.debugDescription), expected one character deleted"
+    }),
     ("block cursor overlay on an empty line matches a selected character", {
         setBody("abc\n|\ndef")
         usleep(200_000)

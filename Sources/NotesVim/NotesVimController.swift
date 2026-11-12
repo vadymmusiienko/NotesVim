@@ -137,7 +137,7 @@ final class NotesVimController {
         if engine.mode == .insert, !key.isEscape, !isInNoteList { return false }
 
         let body: AccessibilityText
-        switch notes.focus() {
+        switch focusWaitingForNotes(notes) {
         case let .noteBody(focused):
             body = focused
         case .noteList:
@@ -146,9 +146,17 @@ final class NotesVimController {
         case .other:
             setInNoteList(false)
             return false
+        case .unknown:
+            // Notes is stuck. Typed into the note, a Vim command would replace the character
+            // under the block cursor, so it is dropped instead.
+            trace("Notes is not answering, dropping \(key)")
+            return true
         }
         setInNoteList(false)
-        noticeOpenedNote(body)
+        guard noticeOpenedNote(body) != nil else {
+            trace("Notes is not answering, dropping \(key)")
+            return true
+        }
         if engine.mode == .insert, !key.isEscape { return false }
 
         if key.control, key.command == "h" {
@@ -170,6 +178,18 @@ final class NotesVimController {
         apply(response, to: body, text: snapshot.text, leftInsertMode: modeBefore == .insert && engine.mode != .insert)
         stateChanged()
         return true
+    }
+
+    /// What has focus in Notes. While Notes is busy it does not answer; keys typed meanwhile
+    /// wait their turn on the tap thread, so waiting here a little keeps them all, in order.
+    private func focusWaitingForNotes(_ notes: NotesApplication) -> NotesApplication.Focus {
+        var focus = notes.focus()
+        let deadline = Date().addingTimeInterval(1.5)
+        while case .unknown = focus, Date() < deadline {
+            usleep(50_000)
+            focus = notes.focus()
+        }
+        return focus
     }
 
     /// The note list has no text to edit: `j` and `k` move to the next and previous note (Notes
@@ -344,13 +364,27 @@ final class NotesVimController {
             return
         }
         let focus = notes.focus()
+        if case .unknown = focus {
+            // Notes is busy; nothing is known about focus, so nothing changes. Look again soon.
+            scheduleSync(after: 0.25)
+            return
+        }
         if case .noteList = focus { setInNoteList(true) } else { setInNoteList(false) }
         guard case let .noteBody(body) = focus else {
             // Focus is in the note list, the search field or a sheet.
             leaveNoteBody()
             return
         }
-        guard !noticeOpenedNote(body), engine.mode != .insert else { return }
+        switch noticeOpenedNote(body) {
+        case nil:
+            scheduleSync(after: 0.25)
+            return
+        case true?:
+            return
+        case false?:
+            break
+        }
+        guard engine.mode != .insert else { return }
         if let pending = pendingSeparator, let current = body.selection(), current != pending.expected {
             settlePendingSeparator(body)
             return
@@ -366,20 +400,22 @@ final class NotesVimController {
 
     /// Starts over when the note body gets focus or shows another note: in Normal mode to read
     /// and move around an existing note, in Insert mode for a new, empty one so typing can start
-    /// right away. Returns whether that happened.
-    @discardableResult
-    private func noticeOpenedNote(_ body: AccessibilityText) -> Bool {
-        let identifier = body.noteIdentifier
+    /// right away. Returns whether that happened, or nil when Notes did not answer, in which case
+    /// nothing changed and the caller should try again later.
+    private func noticeOpenedNote(_ body: AccessibilityText) -> Bool? {
+        guard let identifier = body.noteIdentifier else { return nil }
         if let openNote, CFEqual(openNote.element, body.element), openNote.identifier == identifier { return false }
+        // Read before deciding anything: an unanswered read is not an empty note.
+        guard let snapshot = body.snapshot() else { return nil }
         openNote = (body.element, identifier)
         pendingSeparator = nil
-        if let snapshot = body.snapshot(), !snapshot.text.isEmpty {
+        if !snapshot.text.isEmpty {
             let selection = engine.enterNormalMode(in: snapshot)
-            trace("opened note \(identifier ?? "?"), Normal mode, block \(selection)")
+            trace("opened note \(identifier), Normal mode, block \(selection)")
             body.select(selection)
             if let actual = body.snapshot() { engine.confirm(actual) }
         } else {
-            trace("opened empty note \(identifier ?? "?"), Insert mode")
+            trace("opened empty note \(identifier), Insert mode")
             engine.reset()
         }
         stateChanged()
