@@ -3,6 +3,7 @@ import VimEngine
 
 /// Menu bar badge showing the current mode (N, I, V, VL) plus a small settings menu.
 /// It is only in the menu bar while Notes is the active app, and dimmed when Vim keys are off.
+/// A lock shows that another app's Secure Input keeps NotesVim from seeing keys.
 @MainActor
 final class StatusItemController: NSObject, NSMenuDelegate {
     private let controller: NotesVimController
@@ -10,9 +11,15 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     private let lifecycle: Lifecycle
     private let welcome: WelcomeWindow
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-    private var imageCache: [String: NSImage] = [:]
+    private var imageCache: [Badge: NSImage] = [:]
+
+    enum Badge: Hashable {
+        case mode(String, filled: Bool)
+        case secureInput
+    }
 
     private let statusLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let secureInputHint = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let permissionItem = NSMenuItem(title: "Grant Accessibility Access…", action: #selector(grantAccess), keyEquivalent: "")
     private let enabledItem = NSMenuItem(title: "Enable Vim Keys in Notes", action: #selector(toggleEnabled), keyEquivalent: "")
     private let screenLinesItem = NSMenuItem(title: "j and k Move by Visual Lines", action: #selector(toggleScreenLines), keyEquivalent: "")
@@ -33,20 +40,21 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     func update() {
         guard let button = item.button else { return }
-        let label: String
-        let filled: Bool
+        let paused = settings.isEnabled && controller.isPausedForSecureInput
+        let shown: Badge
         switch controller.mode {
+        case _ where paused: shown = .secureInput
         // Moving through the note list with j and k feels like Normal mode.
-        case .insert where controller.isInNoteList: (label, filled) = ("N", true)
-        case .insert: (label, filled) = ("I", false)
-        case .normal: (label, filled) = ("N", true)
-        case .visual: (label, filled) = ("V", true)
-        case .visualLine: (label, filled) = ("VL", true)
+        case .insert where controller.isInNoteList: shown = .mode("N", filled: true)
+        case .insert: shown = .mode("I", filled: false)
+        case .normal: shown = .mode("N", filled: true)
+        case .visual: shown = .mode("V", filled: true)
+        case .visualLine: shown = .mode("VL", filled: true)
         }
         // Without the permission it stays visible everywhere, so access can be granted from its menu.
         item.isVisible = controller.isNotesActive || !controller.hasPermission
-        button.image = badge(label, filled: filled)
-        button.appearsDisabled = !(controller.isNotesActive && settings.isEnabled && controller.hasPermission)
+        button.image = badge(shown)
+        button.appearsDisabled = paused || !(controller.isNotesActive && settings.isEnabled && controller.hasPermission)
         button.toolTip = "NotesVim: \(statusText)"
     }
 
@@ -54,6 +62,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         if !controller.hasPermission { return "Needs Accessibility access" }
         if !settings.isEnabled { return "Off" }
         guard controller.isNotesActive else { return "Waiting for Notes" }
+        if controller.isPausedForSecureInput { return "Paused while \(secureInputOwner) has Secure Input on" }
         if controller.isInNoteList { return "Note list" }
         switch controller.mode {
         case .insert: return "Insert mode"
@@ -63,12 +72,16 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         }
     }
 
+    private var secureInputOwner: String { SecureInput.owner()?.localizedName ?? "another app" }
+
     private func buildMenu() -> NSMenu {
         let menu = NSMenu()
         menu.delegate = self
         statusLine.isEnabled = false
+        secureInputHint.isEnabled = false
         for menuItem in [permissionItem, enabledItem, screenLinesItem, startWithNotesItem] { menuItem.target = self }
         menu.addItem(statusLine)
+        menu.addItem(secureInputHint)
         menu.addItem(permissionItem)
         menu.addItem(.separator())
         menu.addItem(enabledItem)
@@ -89,6 +102,9 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         statusLine.title = statusText
+        // Password fields hold it only while they have focus; an app that forgot to let go holds it until it quits.
+        secureInputHint.isHidden = !(settings.isEnabled && controller.isNotesActive && controller.isPausedForSecureInput)
+        secureInputHint.title = "Vim keys return when \(secureInputOwner) turns it off or quits"
         permissionItem.isHidden = controller.hasPermission
         enabledItem.state = settings.isEnabled ? .on : .off
         screenLinesItem.state = settings.verticalMovesUseScreenLines ? .on : .off
@@ -129,21 +145,28 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         }
     }
 
-    /// A rounded badge with the mode letters, sized like the system's own menu bar badges (the
-    /// input source indicator, for example). Filled with knocked-out letters in Normal and
-    /// Visual mode, outlined in Insert mode. Template image, so it follows the menu bar style.
-    private func badge(_ label: String, filled: Bool) -> NSImage {
-        let key = "\(label)-\(filled)"
-        if let cached = imageCache[key] { return cached }
-        let image = Self.drawBadge(label, filled: filled)
-        imageCache[key] = image
+    private func badge(_ badge: Badge) -> NSImage {
+        if let cached = imageCache[badge] { return cached }
+        let image = switch badge {
+        case let .mode(label, filled): Self.drawBadge(label, filled: filled)
+        case .secureInput: Self.drawBadge(nil, filled: false)
+        }
+        imageCache[badge] = image
         return image
     }
 
-    static func drawBadge(_ label: String, filled: Bool) -> NSImage {
+    /// A rounded badge with the mode letters, sized like the system's own menu bar badges (the
+    /// input source indicator, for example). Filled with knocked-out letters in Normal and
+    /// Visual mode, outlined in Insert mode. Without a label it holds a lock, for Secure Input.
+    /// Template image, so it follows the menu bar style.
+    static func drawBadge(_ label: String?, filled: Bool) -> NSImage {
         let font = NSFont.systemFont(ofSize: 11, weight: .bold)
         let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.black]
-        let textSize = (label as NSString).size(withAttributes: attributes)
+        let lock = label == nil
+            ? NSImage(systemSymbolName: "lock.fill", accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: 9, weight: .bold))
+            : nil
+        let textSize = lock?.size ?? ((label ?? "") as NSString).size(withAttributes: attributes)
         let badgeHeight: CGFloat = 15
         let badgeWidth = max(badgeHeight, ceil(textSize.width) + 7)
         let size = NSSize(width: badgeWidth + 2, height: 18)
@@ -158,8 +181,14 @@ final class StatusItemController: NSObject, NSMenuDelegate {
                 outline.lineWidth = 1.2
                 outline.stroke()
             }
-            let origin = NSPoint(x: frame.midX - textSize.width / 2, y: frame.midY - textSize.height / 2 + 0.5)
-            (label as NSString).draw(at: origin, withAttributes: attributes)
+            if let lock {
+                // Whole points keep the symbol's edges sharp.
+                let origin = NSPoint(x: (frame.midX - textSize.width / 2).rounded(), y: (frame.midY - textSize.height / 2).rounded())
+                lock.draw(in: NSRect(origin: origin, size: textSize))
+            } else if let label {
+                let origin = NSPoint(x: frame.midX - textSize.width / 2, y: frame.midY - textSize.height / 2 + 0.5)
+                (label as NSString).draw(at: origin, withAttributes: attributes)
+            }
             return true
         }
         image.isTemplate = true

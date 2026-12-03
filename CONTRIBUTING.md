@@ -38,7 +38,8 @@ update.
 2`, once), a new note (it creates one and deletes it again), the note list, the block cursor
   overlay, the menu bar icon, and a launcher panel taking the keyboard.
 
-`./scripts/e2e.sh scenarios` runs only those checks. `NOTESVIM_DEBUG=1 NOTESVIM_LOG=/tmp/nv.log
+`./scripts/e2e.sh scenarios` runs only those checks, `./scripts/e2e.sh "Secure Input"` only the scenarios
+whose name contains that text. `NOTESVIM_DEBUG=1 NOTESVIM_LOG=/tmp/nv.log
 ./scripts/e2e.sh` traces every key NotesVim handles.
 
 ## How it works
@@ -61,6 +62,10 @@ update.
   apart, so opening a note can start in Normal mode. The note list is the `AXTable` whose
   identifier starts with `ICMNoteListTableView`. These are Notes internals and may change with
   macOS updates.
+- While any app has Secure Input on (password fields; some browsers forget to turn it off),
+  macOS delivers no keys to event taps, so every key goes straight to Notes. NotesVim checks for
+  it while Notes is active, pauses with a plain caret instead of a block cursor that keys would
+  type over, and resumes once it is off.
 - On empty lines there is no character to select, so a small click-through window draws the
   block, in the colour AppKit derives from Notes' accent colour.
 - **`NotesVimLauncher`** is a login item inside the app bundle that starts NotesVim whenever Notes

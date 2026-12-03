@@ -77,6 +77,10 @@ If you already deleted the app: remove **NotesVim** from **System Settings → G
 
 - **Keys do nothing in Notes.** Check that NotesVim is switched on in **System Settings → Privacy
   & Security → Accessibility**. After installing a new version, switch it off and on again.
+- **The badge shows a lock and keys type text.** Another app has turned on Secure Input, which
+  password fields use so no other app can read what is typed. While it is on, macOS shows no keys
+  to NotesVim, so it pauses and names the app in its menu. Vim keys come back as soon as that app
+  turns it off. Some apps, browsers in particular, forget to; quitting the app always ends it.
 - **NotesVim does not start with Notes.** Make sure it is in Applications, that **Start with
   Notes** is checked in its menu, and that **NotesVim** is allowed in **System Settings → General →
   Login Items & Extensions**.

@@ -29,6 +29,14 @@ final class NotesVimController {
     /// `g` was typed in the note list, waiting for the second `g` of `gg`.
     private var pendingListG = false
     private var permissionTimer: Timer?
+    /// Some app has Secure Input on, so the event tap sees no keys and every key goes straight
+    /// to Notes. NotesVim stays in Insert mode meanwhile: a block cursor would only be typed over.
+    private(set) var isPausedForSecureInput = false
+    /// Whether to go back to Normal mode once Secure Input is off: NotesVim was in Normal mode,
+    /// or opened a note, when it paused.
+    private var resumesInNormalMode = false
+    /// Watches Secure Input while Notes is the active app; macOS sends no notification for it.
+    private var secureInputTimer: Timer?
     private var syncScheduled = false
     /// The arrow key sent to end Notes' undo grouping, until Notes has processed it.
     private var pendingSeparator: (expected: NSRange, caretAfterArrow: Int)?
@@ -59,6 +67,8 @@ final class NotesVimController {
                 self.tap = nil
                 self.openNote = nil
                 self.isInNoteList = false
+                self.isPausedForSecureInput = false
+                self.resumesInNormalMode = false
                 self.engine.reset()
                 self.frontmostApplicationChanged()
             }
@@ -107,10 +117,58 @@ final class NotesVimController {
                 tap = KeyEventTap(processIdentifier: pid) { [weak self] event in self?.handleKeyDown(event) ?? false }
                 if tap == nil { trace("could not create the event tap for Notes") }
             }
+            checkSecureInput()
             scheduleSync()
         }
+        watchSecureInput(isNotesActive && settings.isEnabled)
         // The tap only ever sees keys sent to Notes, so it can stay on while Notes is in the background.
         tap?.isEnabled = settings.isEnabled
+        stateChanged()
+    }
+
+    // MARK: Secure Input
+
+    private func watchSecureInput(_ watch: Bool) {
+        if !watch {
+            secureInputTimer?.invalidate()
+            secureInputTimer = nil
+        } else if secureInputTimer == nil {
+            secureInputTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.checkSecureInput() }
+            }
+        }
+    }
+
+    private func checkSecureInput() {
+        guard settings.isEnabled, SecureInput.isOn != isPausedForSecureInput else { return }
+        if isPausedForSecureInput { resumeAfterSecureInput() } else { pauseForSecureInput() }
+    }
+
+    /// Leaves the note with a normal caret where the block cursor was, so keys typed while
+    /// NotesVim cannot see them are inserted there, exactly as without NotesVim.
+    private func pauseForSecureInput() {
+        trace("Secure Input is on (\(SecureInput.owner()?.localizedName ?? "unknown app")), pausing")
+        isPausedForSecureInput = true
+        resumesInNormalMode = engine.mode != .insert
+        if engine.mode != .insert, let body = notes?.focusedNoteBody(), let selection = body.selection() {
+            body.select(NSRange(location: selection.location, length: 0))
+        }
+        engine.reset()
+        pendingSeparator = nil
+        pendingListG = false
+        stateChanged()
+    }
+
+    private func resumeAfterSecureInput() {
+        trace("Secure Input is off, resuming in \(resumesInNormalMode ? "Normal" : "Insert") mode")
+        isPausedForSecureInput = false
+        // A key the tap saw in the meantime (Escape) may have left Insert mode already.
+        if resumesInNormalMode, engine.mode == .insert, let body = notes?.focusedNoteBody(),
+           let snapshot = body.snapshot(), !snapshot.text.isEmpty {
+            body.select(engine.enterNormalMode(in: snapshot))
+            if let actual = body.snapshot() { engine.confirm(actual) }
+        }
+        resumesInNormalMode = false
         stateChanged()
     }
 
@@ -409,7 +467,14 @@ final class NotesVimController {
         guard let snapshot = body.snapshot() else { return nil }
         openNote = (body.element, identifier)
         pendingSeparator = nil
-        if !snapshot.text.isEmpty {
+        if isPausedForSecureInput {
+            trace("opened note \(identifier) during Secure Input, Insert mode until it is off")
+            // A plain caret, like a block cursor in Normal mode, replaces whatever selection the
+            // note had (a block cursor left over from before, say), so typing cannot replace it.
+            body.select(NSRange(location: snapshot.selection.location, length: 0))
+            engine.reset()
+            resumesInNormalMode = !snapshot.text.isEmpty
+        } else if !snapshot.text.isEmpty {
             let selection = engine.enterNormalMode(in: snapshot)
             trace("opened note \(identifier), Normal mode, block \(selection)")
             body.select(selection)

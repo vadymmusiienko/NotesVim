@@ -221,6 +221,14 @@ func marked(_ text: String, _ selection: NSRange) -> String {
     return ns.substring(to: selection.location) + "|" + ns.substring(from: selection.location)
 }
 
+// While some app holds Secure Input no key reaches NotesVim, so every case would fail.
+if IsSecureEventInputEnabled() {
+    print("Secure Input is on, so NotesVim cannot see any keys. Find the app holding it with")
+    print("  ioreg -l -w 0 | grep -o '\"kCGSSessionSecureInputPID\"=[0-9]*'")
+    print("and quit it (or focus and leave its password field), then run the test again.")
+    exit(1)
+}
+
 let filter = CommandLine.arguments.dropFirst().first
 var failures = 0
 let notes = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Notes")[0]
@@ -338,6 +346,15 @@ func click(_ point: CGPoint) {
 }
 
 func near(_ a: CGFloat, _ b: CGFloat, _ tolerance: CGFloat = 1) -> Bool { abs(a - b) <= tolerance }
+
+/// The NotesVim menu bar icon's tooltip, which names the mode. Nil while the icon is hidden.
+func statusItemHelp() -> String? {
+    guard let app = NSWorkspace.shared.runningApplications.first(where: { $0.executableURL?.lastPathComponent == "NotesVim" }),
+          let bar = attribute(AXUIElementCreateApplication(app.processIdentifier), "AXExtrasMenuBar"),
+          CFGetTypeID(bar) == AXUIElementGetTypeID(),
+          let item = (attribute(bar as! AXUIElement, kAXChildrenAttribute) as? [AXUIElement])?.first else { return nil }
+    return attribute(item, kAXHelpAttribute) as? String
+}
 
 func describe(_ rect: CGRect?) -> String {
     rect.map { "(\($0.minX), \($0.minY), \($0.width)×\($0.height))" } ?? "none"
@@ -497,6 +514,39 @@ let scenarios: [(String, () -> String?)] = [
         let afterX = String((attribute(noteBody(), kAXValueAttribute) as! String).dropFirst(title.count))
         return afterX.hasPrefix("abc\n") && afterX.count == 6 ? nil : "x after the freeze gave \(afterX.debugDescription), expected one character deleted"
     }),
+    ("keys pressed while another app holds Secure Input are typed as text, never over a block cursor", {
+        // Secure Input (password fields, some browsers forget to turn it off) hides every key
+        // from event taps, so NotesVim cannot see them. It must not leave a one-character
+        // selection for them to replace, and must come back once Secure Input is off.
+        func state() -> (String, NSRange) {
+            let body = noteBody()
+            var selection = range(body)
+            selection.location -= title.utf16.count
+            return (String((attribute(body, kAXValueAttribute) as! String).dropFirst(title.count)), selection)
+        }
+        setBody("a|bc")
+        EnableSecureEventInput()
+        usleep(1_000_000)
+        let paused = state()
+        let pausedHint = statusItemHelp()
+        type("x")
+        usleep(400_000)
+        let typed = state()
+        DisableSecureEventInput()
+        usleep(1_000_000)
+        let resumed = state()
+        let resumedHint = statusItemHelp()
+        type("x")
+        usleep(400_000)
+        let afterX = state()
+        guard paused.1 == NSRange(location: 1, length: 0) else { return "with Secure Input on the selection is \(paused.1), expected a caret at 1" }
+        guard pausedHint?.contains("Secure Input") == true else { return "the menu bar icon says \(String(describing: pausedHint).debugDescription)" }
+        guard typed.0 == "axbc" else { return "x typed with Secure Input on gave \(typed.0.debugDescription)" }
+        guard resumed.1.length == 1, resumedHint?.contains("Normal") == true else {
+            return "after Secure Input the selection is \(resumed.1), the icon says \(String(describing: resumedHint).debugDescription)"
+        }
+        return afterX.0.count == 3 ? nil : "x after Secure Input gave \(afterX.0.debugDescription), expected one character deleted"
+    }),
     ("block cursor overlay on an empty line matches a selected character", {
         setBody("abc\n|\ndef")
         usleep(200_000)
@@ -558,12 +608,10 @@ let scenarios: [(String, () -> String?)] = [
     }),
 ]
 
-if filter == nil || filter == "scenarios" {
-    for (name, run) in scenarios {
-        let problem = run()
-        if problem != nil { failures += 1 }
-        print("\(problem == nil ? "PASS" : "FAIL") \(name)" + (problem.map { "\n     \($0)" } ?? ""))
-    }
+for (name, run) in scenarios where filter == nil || filter == "scenarios" || name.contains(filter!) {
+    let problem = run()
+    if problem != nil { failures += 1 }
+    print("\(problem == nil ? "PASS" : "FAIL") \(name)" + (problem.map { "\n     \($0)" } ?? ""))
 }
 
 type("<Esc>")
